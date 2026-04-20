@@ -1,0 +1,157 @@
+name: WebKit JSC Fuzzer
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'   # كل 6 ساعات
+  workflow_dispatch:
+    inputs:
+      iters:
+        description: 'Max iterations (0=unlimited within timeout)'
+        required: false
+        default: '2000'
+      target:
+        description: 'Target (all/uaf_butterfly/typedarray_oob/register_overflow/dataview_rab)'
+        required: false
+        default: 'all'
+
+jobs:
+  fuzz:
+    name: Fuzz WebKit JSC
+    runs-on: ubuntu-22.04
+    timeout-minutes: 340      # 5h 40m — stays within 6h GitHub limit
+
+    env:
+      WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
+      ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1:symbolize=1:detect_use_after_free=1"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+      JSC_useArrayAllocationSinking: "true"
+      JSC_useDFGJIT: "true"
+      JSC_useFTLJIT: "true"
+      JSC_thresholdForJITAfterWarmUp: "10"
+      JSC_thresholdForOptimizeAfterWarmUp: "100"
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+      TG_CHAT_ID:   ${{ secrets.TG_CHAT_ID }}
+
+    steps:
+      # ── Checkout ──────────────────────────────────────────────────────────
+      - name: Checkout fuzzer repo
+        uses: actions/checkout@v4
+
+      # ── Cache WebKit build ─────────────────────────────────────────────────
+      - name: Cache WebKit build
+        id: cache-webkit
+        uses: actions/cache@v4
+        with:
+          path: |
+            WebKit
+            WebKitBuild
+          key: webkit-asan-${{ runner.os }}-${{ hashFiles('webkit_commit.txt') }}
+          restore-keys: webkit-asan-${{ runner.os }}-
+
+      # ── Install dependencies ───────────────────────────────────────────────
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build python3 python3-pip \
+            libicu-dev ruby perl \
+            clang-14 llvm-14 \
+            libglib2.0-dev pkg-config \
+            git curl ca-certificates
+
+      - name: Install Python dependencies
+        run: pip3 install requests
+
+      # ── Clone WebKit (if not cached) ───────────────────────────────────────
+      - name: Clone WebKit
+        if: steps.cache-webkit.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth=1 https://github.com/WebKit/WebKit.git WebKit
+          git -C WebKit rev-parse HEAD > webkit_commit.txt
+
+      # ── Build WebKit with ASan ─────────────────────────────────────────────
+      - name: Build WebKit JSCOnly + ASan
+        if: steps.cache-webkit.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p WebKitBuild/ASan
+          cmake -B WebKitBuild/ASan WebKit \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-14 \
+            -DCMAKE_CXX_COMPILER=clang++-14 \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g1" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g1 -std=c++20" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DPORT=JSCOnly \
+            -DENABLE_JIT=ON \
+            -DENABLE_DFG_JIT=ON \
+            -DENABLE_FTL_JIT=ON \
+            -DENABLE_WEBASSEMBLY=OFF \
+            -DENABLE_MINIBROWSER=OFF
+          cmake --build WebKitBuild/ASan --parallel $(nproc) -- -k 0
+
+      # ── Locate jsc binary ──────────────────────────────────────────────────
+      - name: Find jsc binary
+        id: find-jsc
+        run: |
+          JSC=$(find WebKitBuild/ASan -name "jsc" -type f | head -1)
+          echo "JSC_PATH=$JSC" >> $GITHUB_ENV
+          echo "Found jsc: $JSC"
+          $JSC -e 'print("jsc ok: " + (1+1))'
+
+      # ── Seed corpus ────────────────────────────────────────────────────────
+      - name: Seed corpus
+        run: |
+          python3 fuzzer_agent.py --seed-only \
+            --jsc "$JSC_PATH" \
+            --corpus ./corpus \
+            --crashes ./crashes
+
+      # ── Restore crash corpus from cache ────────────────────────────────────
+      - name: Restore crash corpus cache
+        uses: actions/cache@v4
+        with:
+          path: corpus
+          key: corpus-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: corpus-${{ runner.os }}-
+
+      # ── Run fuzzer ─────────────────────────────────────────────────────────
+      - name: Run fuzzer
+        timeout-minutes: 300
+        run: |
+          ITERS="${{ github.event.inputs.iters || '2000' }}"
+          python3 fuzzer_agent.py \
+            --jsc "$JSC_PATH" \
+            --timeout 10 \
+            --iters "$ITERS" \
+            --corpus ./corpus \
+            --crashes ./crashes \
+            --tg-token "$TG_BOT_TOKEN" \
+            --tg-chat  "$TG_CHAT_ID"
+
+      # ── Upload crashes ─────────────────────────────────────────────────────
+      - name: Upload crash artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crashes-${{ github.run_id }}
+          path: crashes/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      # ── Upload logs ────────────────────────────────────────────────────────
+      - name: Upload fuzzer log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzzer-log-${{ github.run_id }}
+          path: fuzzer.log
+          if-no-files-found: ignore
+
+      # ── Save corpus cache ──────────────────────────────────────────────────
+      - name: Save corpus cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: corpus
+          key: corpus-${{ runner.os }}-${{ github.run_id }}
